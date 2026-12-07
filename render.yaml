@@ -1,0 +1,18 @@
+# Render Blueprint — FREE Web Service version
+# IMPORTANT: Do NOT choose "Background Worker" — that is $7/month, no free tier.
+# This is a Web Service on the Free plan ($0). It spins down after
+# 15 mins idle, so ping its URL every 10 mins with UptimeRobot (free)
+# to keep it awake. 750 free hours/month = ~31 days, just fits.
+services:
+  - type: web
+    name: forex-telegram-bot
+    env: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py
+    healthCheckPath: /
+    envVars:
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: ACCOUNT_BALANCE
+        value: "100"
