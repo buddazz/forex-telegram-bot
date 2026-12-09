@@ -36,10 +36,42 @@ MAX_RISK_PERCENT = 2.0
 MAX_LOT = 0.02
 MIN_LOT = 0.01
 
+# Whole Forex market, at James's request Dec 8, 2026 — all liquid
+# majors and minors, not just the original four. Same strict rules
+# on every pair, one trade per pair. Gold stays in the list for
+# signals only (OVER-RISK, skipped by the auto-trader).
 PAIRS = {
+    # Majors
     "EURUSD": "EURUSD=X",
     "GBPUSD": "GBPUSD=X",
     "USDJPY": "USDJPY=X",
+    "USDCHF": "USDCHF=X",
+    "USDCAD": "USDCAD=X",
+    "AUDUSD": "AUDUSD=X",
+    "NZDUSD": "NZDUSD=X",
+    # Minors — EUR crosses
+    "EURGBP": "EURGBP=X",
+    "EURJPY": "EURJPY=X",
+    "EURCHF": "EURCHF=X",
+    "EURCAD": "EURCAD=X",
+    "EURAUD": "EURAUD=X",
+    "EURNZD": "EURNZD=X",
+    # Minors — GBP crosses
+    "GBPJPY": "GBPJPY=X",
+    "GBPCHF": "GBPCHF=X",
+    "GBPCAD": "GBPCAD=X",
+    "GBPAUD": "GBPAUD=X",
+    "GBPNZD": "GBPNZD=X",
+    # Minors — AUD / NZD / CHF / CAD crosses
+    "AUDJPY": "AUDJPY=X",
+    "AUDCHF": "AUDCHF=X",
+    "AUDCAD": "AUDCAD=X",
+    "AUDNZD": "AUDNZD=X",
+    "CHFJPY": "CHFJPY=X",
+    "CADJPY": "CADJPY=X",
+    "NZDJPY": "NZDJPY=X",
+    "NZDCAD": "NZDCAD=X",
+    "NZDCHF": "NZDCHF=X",
     "XAUUSD": "GC=F",  # gold futures proxy for spot XAUUSD — confirm price in MT4
     # WARNING: gold on a $100 account — 0.01 lot risks $1 per $1 move,
     # so a usable $5-10 stop risks 5-10%, over the 2% max. Added at
@@ -47,13 +79,17 @@ PAIRS = {
     # are for demo / bigger account only, not for a $100 live trade.
 }
 
-# Pip size per symbol
+# Pip size per symbol — JPY pairs use 0.01, everything else 0.0001
+# (gold 0.10). pip_for() defaults to 0.0001 for anything not listed.
+JPY_PAIRS = {"USDJPY", "EURJPY", "GBPJPY", "AUDJPY", "CHFJPY", "CADJPY", "NZDJPY"}
 PIP_BY_SYMBOL = {
     "EURUSD": 0.0001,
     "GBPUSD": 0.0001,
     "USDJPY": 0.01,
     "XAUUSD": 0.10,
 }
+for _p in JPY_PAIRS:
+    PIP_BY_SYMBOL.setdefault(_p, 0.01)
 # SL clamp in pips per symbol — gold needs $3-10, i.e. 30-100 pips at $0.10/pip
 SL_PIPS_BY_SYMBOL = {
     "EURUSD": (10, 40),
@@ -68,11 +104,53 @@ def pip_for(symbol: str) -> float:
     return PIP_BY_SYMBOL.get(symbol.upper(), 0.0001)
 
 
+# --- Pip value per pair, done properly for the whole market ---
+# 0.01 lot = 1,000 units. $ per pip = 1,000 x pip x (USD value of
+# 1 unit of the quote currency). Quote USD = 1.0, quote JPY = 1/USD-JPY,
+# quote GBP = GBP-USD, and so on. Rates are fetched from Yahoo once
+# and cached for an hour; on any fetch failure it falls back to 1.0,
+# i.e. the old flat $0.10/pip estimate, so sizing never blocks.
+_RATE_CACHE = {"rates": {}, "ts": 0.0}
+
+
+def _quote_usd_rate(quote: str) -> float:
+    import time as _time
+    if quote == "USD":
+        return 1.0
+    now = _time.time()
+    if now - _RATE_CACHE["ts"] > 3600:
+        _RATE_CACHE["rates"] = {}
+        _RATE_CACHE["ts"] = now
+    if quote in _RATE_CACHE["rates"]:
+        return _RATE_CACHE["rates"][quote]
+    ticker = {"JPY": "USDJPY=X", "GBP": "GBPUSD=X", "AUD": "AUDUSD=X",
+              "NZD": "NZDUSD=X", "CHF": "USDCHF=X", "CAD": "USDCAD=X",
+              "EUR": "EURUSD=X"}.get(quote)
+    if not ticker:
+        return 1.0
+    try:
+        import yfinance as _yf
+        df = _yf.download(ticker, period="1d", interval="1d",
+                          progress=False, auto_adjust=False)
+        if isinstance(df.columns, pd.MultiIndex):
+            df.columns = df.columns.get_level_values(0)
+        last_close = df["Close"].iloc[-1]
+        price = float(last_close.iloc[0]) if hasattr(last_close, "iloc") else float(last_close)
+        # USDJPY / USDCHF / USDCAD are quote-per-USD, so invert.
+        rate = 1.0 / price if quote in ("JPY", "CHF", "CAD") else price
+        _RATE_CACHE["rates"][quote] = rate
+        return rate
+    except Exception:
+        return 1.0
+
+
 def pip_value_001_lot(symbol: str, price: float) -> float:
-    """$ risk per pip on a 0.01 lot. EUR/GBP: $0.10. USDJPY: ~$0.06 at 160. Gold: $0.10."""
-    if symbol.upper() == "USDJPY" and price:
-        return 10.0 / price  # 1000 units x 0.01 JPY = 10 JPY, in USD
-    return 0.10
+    """$ risk per pip on a 0.01 lot. EURUSD/GBPUSD: $0.10. USDJPY:
+    ~$0.06 at 160. EURGBP: ~$0.13 at GBPUSD 1.30. Gold: $0.10."""
+    if symbol.upper() == "XAUUSD":
+        return 0.10  # 0.01 lot gold = 1 oz, $0.10 per $0.10 move
+    quote = symbol.upper()[3:]
+    return 1000 * pip_for(symbol) * _quote_usd_rate(quote)
 
 
 def fetch_data(symbol: str, period: str = "5d", interval: str = "15m"):
@@ -247,22 +325,15 @@ def check_signal(symbol: str, df=None):
 
     # Pullback: price within 0.8% of EMA 200
     pullback_ok = abs(price - ema) / ema <= PULLBACK_PCT
+    debug["pullback_ok"] = pullback_ok
     if not pullback_ok:
         debug["reason"] = f"No pullback — price {debug['pullback_pct']:.2f}% from EMA 200 (need ≤0.80%)"
         return debug
 
-    # Triggers in last 3 bars
-    stoch_ok = _stoch_cross_out(df, direction, lookback=3)
-    rsi_ok = _rsi_crossed_50(df, direction, lookback=3)
-
-    if not stoch_ok:
-        debug["reason"] = "Stochastic has not crossed out of oversold/overbought in last 3 bars"
-        return debug
-    if not rsi_ok:
-        debug["reason"] = "RSI 14 has not crossed 50 in trend direction in last 3 bars"
-        return debug
-
-    # SL from recent swing, clamped 10-40 pips
+    # SL / pullback levels are worked out BEFORE the triggers, so a
+    # pullback in progress already has a set-and-forget limit order
+    # ready — James does not want to miss the pullback while waiting
+    # for RSI / Stochastic to cross. SL from recent swing, clamped.
     pip = pip_for(symbol)
     recent = df.iloc[-SWING_LOOKBACK - 1:-1]  # last 10 completed bars
     if direction == "BUY":
@@ -278,22 +349,45 @@ def check_signal(symbol: str, df=None):
     if direction == "BUY":
         sl_price = price - sl_pips * pip
         tp_price = price + sl_pips * RISK_REWARD * pip
+        pb_entry = ema
+        pb_sl = ema - sl_pips * pip
+        pb_tp = ema + sl_pips * RISK_REWARD * pip
     else:
         sl_price = price + sl_pips * pip
         tp_price = price - sl_pips * RISK_REWARD * pip
+        pb_entry = ema
+        pb_sl = ema + sl_pips * pip
+        pb_tp = ema - sl_pips * RISK_REWARD * pip
 
     lot, risk_dollars, risk_pct, skip_reason = lot_size_for_risk(sl_pips, symbol=symbol, price=price)
 
     debug.update({
-        "signal": direction,
-        "entry": price,
         "sl_pips": sl_pips,
         "sl": sl_price,
         "tp": tp_price,
+        "pb_entry": pb_entry,
+        "pb_sl": pb_sl,
+        "pb_tp": pb_tp,
         "lot": lot,
         "risk_dollars": risk_dollars,
         "risk_pct": risk_pct,
         "skip_reason": skip_reason,
+    })
+
+    # Triggers in last 3 bars
+    stoch_ok = _stoch_cross_out(df, direction, lookback=3)
+    rsi_ok = _rsi_crossed_50(df, direction, lookback=3)
+
+    if not stoch_ok:
+        debug["reason"] = "Pullback in progress — Stochastic has not crossed out of oversold/overbought in last 3 bars"
+        return debug
+    if not rsi_ok:
+        debug["reason"] = "Pullback in progress — RSI 14 has not crossed 50 in trend direction in last 3 bars"
+        return debug
+
+    debug.update({
+        "signal": direction,
+        "entry": price,
         "reason": "ALL CHECKS PASSED" if not skip_reason else skip_reason,
     })
 
@@ -323,6 +417,26 @@ def format_signal(result: dict) -> str:
                 f"Reason: {result.get('reason')}\n"
                 f"Try again in a few minutes — Yahoo data can be slow."
             )
+        # Pullback in progress: no full signal yet, but give the
+        # pullback limit order now so James can set it and make
+        # money on the pullback itself, instead of missing it.
+        if result.get("pullback_ok") and result.get("pb_entry") is not None:
+            direction = "BUY" if result.get("trend") == "UP" else "SELL"
+            limit_word = "BUY LIMIT" if direction == "BUY" else "SELL LIMIT"
+            return (
+                f"📊 {result['symbol']} — Pullback in progress\n"
+                f"Price: {_fmt(result.get('price'), dec)}\n"
+                f"EMA 200: {_fmt(result.get('ema200'), dec)} | Pullback: {result.get('pullback_pct', 0):.2f}%\n"
+                f"RSI: {_fmt(result.get('rsi'), 1)} | Stoch: {_fmt(result.get('stoch_k'), 1)}/{_fmt(result.get('stoch_d'), 1)}\n"
+                f"Reason: {result.get('reason')}\n"
+                f"━━━━━━━━━━━━━━\n"
+                f"📌 GET THE PULLBACK — set this now:\n"
+                f"{limit_word} @ {result['pb_entry']:.{dec}f} (EMA 200)\n"
+                f"Stop Loss: {result['pb_sl']:.{dec}f} ({result['sl_pips']} pips)\n"
+                f"Take Profit: {result['pb_tp']:.{dec}f} (2R)\n"
+                f"Lot: {result['lot']:.2f}  |  Risk: ${result['risk_dollars']:.2f} ({result['risk_pct']:.1f}%)\n"
+                f"Set it in MT4 and leave it — it triggers on the pullback."
+            )
         return (
             f"📊 {result['symbol']} — No trade\n"
             f"Price: {_fmt(result.get('price'), dec)}\n"
@@ -332,19 +446,27 @@ def format_signal(result: dict) -> str:
         )
 
     emoji = "🟢 LONG" if result["signal"] == "BUY" else "🔴 SHORT"
+    limit_word = "BUY LIMIT" if result["signal"] == "BUY" else "SELL LIMIT"
     over_risk = "⚠️ OVER-RISK for $100 — do NOT take on $100 live. Demo / bigger account only.\n" if result.get("skip_reason") else ""
     return (
         f"{emoji} {result['symbol']} — M15\n"
         f"━━━━━━━━━━━━━━\n"
-        f"Entry: {result['entry']:.{dec}f}\n"
+        f"Entry (now): {result['entry']:.{dec}f}\n"
         f"Stop Loss: {result['sl']:.{dec}f} ({result['sl_pips']} pips)\n"
         f"Take Profit: {result['tp']:.{dec}f} (2R)\n"
         f"Lot: {result['lot']:.2f}  |  Risk: ${result['risk_dollars']:.2f} ({result['risk_pct']:.1f}%)\n"
         f"━━━━━━━━━━━━━━\n"
+        f"📌 SET-AND-FORGET — pullback pending order:\n"
+        f"{limit_word} @ {result['pb_entry']:.{dec}f} (EMA 200)\n"
+        f"Stop Loss: {result['pb_sl']:.{dec}f}\n"
+        f"Take Profit: {result['pb_tp']:.{dec}f} (2R)\n"
+        f"Set it in MT4 as a pending order and leave it —\n"
+        f"it triggers only if price pulls back to EMA 200.\n"
+        f"━━━━━━━━━━━━━━\n"
         f"RSI: {result['rsi']:.1f} | Stoch: {result['stoch_k']:.1f}/{result['stoch_d']:.1f}\n"
         f"EMA 200: {result['ema200']:.{dec}f} | Pullback: {result['pullback_pct']:.2f}%\n"
         f"{over_risk}"
-        f"Move SL to entry at +1R. Close all by 20:00 ET.\n"
+        f"Move SL to entry at +1R.\n"
         f"Max 3 trades/day, 1 at a time.\n"
         f"⚠️ Not financial advice — $100 account, test on demo first."
     )
